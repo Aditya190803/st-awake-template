@@ -18,18 +18,14 @@ BROWSER_PAGELOAD_TIMEOUT_SECONDS = float(
     os.getenv("BROWSER_PAGELOAD_TIMEOUT_SECONDS", "5")
 )
 SITE_WAIT_SECONDS = float(os.getenv("SITE_WAIT_SECONDS", "25"))
-BUTTON_APPEAR_WAIT_SECONDS = float(
-    os.getenv("BUTTON_APPEAR_WAIT_SECONDS", "12")
-)
-WAKE_CONFIRM_WAIT_SECONDS = float(
-    os.getenv("WAKE_CONFIRM_WAIT_SECONDS", "120")
-)
+BUTTON_APPEAR_WAIT_SECONDS = float(os.getenv("BUTTON_APPEAR_WAIT_SECONDS", "12"))
+WAKE_CONFIRM_WAIT_SECONDS = float(os.getenv("WAKE_CONFIRM_WAIT_SECONDS", "120"))
 WAKE_CLICK_RETRIES = max(1, int(os.getenv("WAKE_CLICK_RETRIES", "3")))
 WAKE_INTERVAL_HOURS = float(os.getenv("WAKE_INTERVAL_HOURS", "10"))
 MAX_CONCURRENT_APPS = max(1, int(os.getenv("MAX_CONCURRENT_APPS", "5")))
 STATE_FILE = os.getenv("WAKE_STATE_FILE", "wakeup_state.json")
 LOG_FILE = os.getenv("WAKE_LOG_FILE", "wakeup_log.txt")
-CHROME_BINARY = os.getenv("CHROME_BINARY", "").strip()
+CHROME_BINARY = os.getenv("CHROME_BINARY", "/usr/bin/chromium").strip()
 CHROMEDRIVER_PATH = os.getenv("CHROMEDRIVER_PATH", "/usr/bin/chromedriver").strip()
 CHROME_USER_DATA_DIR = os.getenv("CHROME_USER_DATA_DIR", "").strip()
 CHROME_PROFILE_DIRECTORY = os.getenv("CHROME_PROFILE_DIRECTORY", "").strip()
@@ -45,8 +41,7 @@ SLEEP_TEXT_MARKERS = (
     "this app has gone to sleep due to inactivity",
     "zzzz",
 )
-NOT_APP_CONTENT_MARKERS = (
-    *SLEEP_TEXT_MARKERS,
+NOT_APP_CONTENT_MARKERS = SLEEP_TEXT_MARKERS + (
     "this app is waking up",
     "your app is waking up",
     "please wait",
@@ -69,15 +64,13 @@ APP_CONTENT_SELECTORS = (
 UNIQUE_STREAMLIT_APPS = list(dict.fromkeys(STREAMLIT_APPS))
 LOG_LOCK = threading.Lock()
 
+
 def log_message(log_file, message: str) -> None:
-    timestamped = (
-        f"[{datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')}]"
-        f" {message}"
-    )
+    timestamped = f"[{datetime.datetime.now()}] {message}"
     with LOG_LOCK:
         log_file.write(f"{timestamped}\n")
         log_file.flush()
-    print(timestamped, flush=True)
+        print(timestamped, flush=True)
 
 
 def should_run_interval(log_file) -> bool:
@@ -108,9 +101,7 @@ def should_run_interval(log_file) -> bool:
 
 
 def write_state() -> None:
-    state = {
-        "last_run_utc": datetime.datetime.now(datetime.timezone.utc).isoformat()
-    }
+    state = {"last_run_utc": datetime.datetime.now(datetime.timezone.utc).isoformat()}
     with open(STATE_FILE, "w", encoding="utf-8") as state_file:
         json.dump(state, state_file)
 
@@ -130,7 +121,6 @@ def create_driver():
     options.add_argument("--dns-prefetch-disable")
     options.add_argument("--disable-sync")
     options.add_argument("--metrics-recording-only")
-    options.add_argument("--window-size=1920,1080")
     if CHROME_USER_DATA_DIR:
         options.add_argument(f"--user-data-dir={CHROME_USER_DATA_DIR}")
     if CHROME_PROFILE_DIRECTORY:
@@ -150,6 +140,19 @@ def find_wake_button(driver):
     return None
 
 
+def sleep_marker_present(driver) -> bool:
+    button = find_wake_button(driver)
+    if button is not None:
+        return True
+
+    try:
+        body_text = driver.find_element(By.TAG_NAME, "body").text.lower()
+    except Exception:
+        body_text = ""
+
+    return any(marker in body_text for marker in SLEEP_TEXT_MARKERS)
+
+
 def click_wake_button_if_available(driver) -> bool:
     button = find_wake_button(driver)
     if button is None:
@@ -166,17 +169,20 @@ def click_wake_button_if_available(driver) -> bool:
     return True
 
 
-def sleep_marker_present(driver) -> bool:
-    button = find_wake_button(driver)
-    if button is not None:
-        return True
+def wait_for_app_after_wake(driver) -> bool:
+    deadline = time.time() + WAKE_CONFIRM_WAIT_SECONDS
+    clicks = 0
 
-    try:
-        body_text = driver.find_element(By.TAG_NAME, "body").text.lower()
-    except Exception:
-        body_text = ""
+    while time.time() < deadline:
+        if app_content_loaded(driver):
+            return True
 
-    return any(marker in body_text for marker in SLEEP_TEXT_MARKERS)
+        if clicks < WAKE_CLICK_RETRIES and click_wake_button_if_available(driver):
+            clicks += 1
+
+        time.sleep(2)
+
+    return False
 
 
 def app_content_loaded(driver) -> bool:
@@ -201,28 +207,9 @@ def app_content_loaded(driver) -> bool:
         return True
 
     try:
-        return any(
-            driver.find_elements(By.CSS_SELECTOR, selector)
-            for selector in APP_CONTENT_SELECTORS
-        )
+        return any(driver.find_elements(By.CSS_SELECTOR, selector) for selector in APP_CONTENT_SELECTORS)
     except Exception:
         return False
-
-
-def wait_for_app_after_wake(driver) -> bool:
-    deadline = time.time() + WAKE_CONFIRM_WAIT_SECONDS
-    clicks = 0
-
-    while time.time() < deadline:
-        if app_content_loaded(driver):
-            return True
-
-        if clicks < WAKE_CLICK_RETRIES and click_wake_button_if_available(driver):
-            clicks += 1
-
-        time.sleep(2)
-
-    return False
 
 
 def check_site(url: str) -> tuple[str, str]:
@@ -243,18 +230,15 @@ def check_site(url: str) -> tuple[str, str]:
                 button_deadline = time.time() + BUTTON_APPEAR_WAIT_SECONDS
                 while time.time() < button_deadline:
                     if click_wake_button_if_available(driver):
-                        if wait_for_app_after_wake(driver):
-                            return (
-                                "woken",
-                                "sleep marker found, wake button clicked, app loaded",
-                            )
-                        return (
-                            "errors",
-                            "wake button clicked but app content did not load",
-                        )
+                        break
                     time.sleep(1)
                 else:
                     return "errors", "sleep markers found but wake button never appeared"
+
+                if wait_for_app_after_wake(driver):
+                    return "woken", "sleep marker found, wake button clicked, and app content loaded"
+
+                return "errors", "wake button clicked but app content did not load before timeout"
 
             if app_content_loaded(driver):
                 return "awake", "app content loaded"
@@ -279,10 +263,13 @@ async def process_site(index: int, total: int, url: str, log_file, semaphore) ->
 async def main() -> None:
     with open(LOG_FILE, "a", encoding="utf-8") as log_file:
         log_message(log_file, "Execution started")
-        log_message(
-            log_file,
-            f"Configured wake interval: every {WAKE_INTERVAL_HOURS} hour(s)",
-        )
+        if ENFORCE_WAKE_INTERVAL and WAKE_INTERVAL_HOURS > 0:
+            log_message(
+                log_file,
+                f"Configured wake interval: every {WAKE_INTERVAL_HOURS} hour(s)",
+            )
+        else:
+            log_message(log_file, "Wake interval disabled; checking apps every run")
         log_message(
             log_file,
             f"Configured concurrency: up to {min(MAX_CONCURRENT_APPS, len(UNIQUE_STREAMLIT_APPS))} app(s)",

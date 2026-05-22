@@ -5,72 +5,30 @@ on:
     branches:
       - main
   schedule:
-    - cron: "0 * * * *"
-  workflow_dispatch:
+      - cron: "0 */12 * * *"
 
 jobs:
   wake-up:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-      WAKE_INTERVAL_HOURS: "1"
-      ENFORCE_WAKE_INTERVAL: "1"
-      WAKE_STATE_FILE: "wakeup_state.json"
-
+    
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Restore wake state cache
-        uses: actions/cache@v5
-        with:
-          path: wakeup_state.json
-          key: wakeup-state-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: |
-            wakeup-state-${{ runner.os }}-
-
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: "3.11"
-
-      - name: Setup Chrome
-        id: setup-chrome
-        uses: browser-actions/setup-chrome@v2.1.2
-        with:
-          install-chromedriver: true
-
-      - name: Verify browser install
-        run: |
-          "${{ steps.setup-chrome.outputs.chrome-path }}" --version
-          "${{ steps.setup-chrome.outputs.chromedriver-path }}" --version
+          python-version: "3.x"
 
       - name: Install dependencies
         run: |
           pip install -r requirements.txt
 
       - name: Run Python script to wake up Streamlit apps
-        env:
-          CHROME_BINARY: ${{ steps.setup-chrome.outputs.chrome-path }}
-          CHROMEDRIVER_PATH: ${{ steps.setup-chrome.outputs.chromedriver-path }}
         run: python wake_up_streamlit.py
 
-      - name: Show logs
-        if: always()
-        run: |
-          echo "=========== LOGS ==========="
-          if [ -f wakeup_log.txt ]; then
-            cat wakeup_log.txt
-          else
-            echo "wakeup_log.txt was not created"
-          fi
-
       - name: Upload log file as artifact
-        if: always()
         uses: actions/upload-artifact@v6
         with:
           name: wakeup-log
           path: wakeup_log.txt
-          retention-days: 1
-          if-no-files-found: warn
