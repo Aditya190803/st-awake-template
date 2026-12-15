@@ -2,6 +2,7 @@ import asyncio
 import datetime
 import json
 import os
+import sys
 import threading
 import time
 
@@ -29,12 +30,16 @@ CHROME_BINARY = os.getenv("CHROME_BINARY", "/usr/bin/chromium").strip()
 CHROMEDRIVER_PATH = os.getenv("CHROMEDRIVER_PATH", "/usr/bin/chromedriver").strip()
 CHROME_USER_DATA_DIR = os.getenv("CHROME_USER_DATA_DIR", "").strip()
 CHROME_PROFILE_DIRECTORY = os.getenv("CHROME_PROFILE_DIRECTORY", "").strip()
-ENFORCE_WAKE_INTERVAL = os.getenv("ENFORCE_WAKE_INTERVAL", "0").strip().lower() in {
-    "1",
-    "true",
-    "yes",
-    "on",
-}
+TRUTHY_VALUES = {"1", "true", "yes", "on"}
+ENFORCE_WAKE_INTERVAL = (
+    os.getenv("ENFORCE_WAKE_INTERVAL", "0").strip().lower() in TRUTHY_VALUES
+)
+FAIL_ON_ERRORS = os.getenv("FAIL_ON_ERRORS", "1").strip().lower() in TRUTHY_VALUES
+
+# Chrome refuses to start a second instance on a user data directory that is
+# already in use, so a shared profile has to be checked one app at a time.
+if CHROME_USER_DATA_DIR:
+    MAX_CONCURRENT_APPS = 1
 
 SLEEP_TEXT_MARKERS = (
     "yes, get this app back up!",
@@ -106,11 +111,20 @@ def write_state() -> None:
         json.dump(state, state_file)
 
 
+def existing_path(path: str) -> str:
+    """Return the path if it points to a file, otherwise an empty string."""
+    return path if path and os.path.isfile(path) else ""
+
+
 def create_driver():
     options = Options()
     options.page_load_strategy = "none"
-    if CHROME_BINARY:
-        options.binary_location = CHROME_BINARY
+    # The defaults match GitHub's Ubuntu runners. When they are missing (for
+    # example on macOS or Windows), let Selenium Manager find a browser and a
+    # matching driver instead of failing on a path that does not exist.
+    chrome_binary = existing_path(CHROME_BINARY)
+    if chrome_binary:
+        options.binary_location = chrome_binary
     options.add_argument("--headless=new")
     options.add_argument("--no-sandbox")
     options.add_argument("--disable-dev-shm-usage")
@@ -125,7 +139,7 @@ def create_driver():
         options.add_argument(f"--user-data-dir={CHROME_USER_DATA_DIR}")
     if CHROME_PROFILE_DIRECTORY:
         options.add_argument(f"--profile-directory={CHROME_PROFILE_DIRECTORY}")
-    service = Service(executable_path=CHROMEDRIVER_PATH)
+    service = Service(executable_path=existing_path(CHROMEDRIVER_PATH) or None)
     return webdriver.Chrome(service=service, options=options)  # pyright: ignore[reportCallIssue]
 
 
@@ -260,7 +274,7 @@ async def process_site(index: int, total: int, url: str, log_file, semaphore) ->
         return url, state, detail
 
 
-async def main() -> None:
+async def main() -> dict[str, int]:
     with open(LOG_FILE, "a", encoding="utf-8") as log_file:
         log_message(log_file, "Execution started")
         if ENFORCE_WAKE_INTERVAL and WAKE_INTERVAL_HOURS > 0:
@@ -277,7 +291,7 @@ async def main() -> None:
 
         if not should_run_interval(log_file):
             log_message(log_file, "Execution finished")
-            return
+            return {}
 
         summary = {"awake": 0, "woken": 0, "errors": 0}
         total = len(UNIQUE_STREAMLIT_APPS)
@@ -299,10 +313,16 @@ async def main() -> None:
             else:
                 log_message(log_file, f"Wake check failed: {url} ({detail})")
 
-        write_state()
+        # Only record a successful run, so a run with failures is retried on
+        # the next schedule instead of being skipped by the wake interval.
+        if summary["errors"] == 0:
+            write_state()
         log_message(log_file, f"Summary: {summary}")
         log_message(log_file, "Execution finished")
+        return summary
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    run_summary = asyncio.run(main())
+    if FAIL_ON_ERRORS and run_summary.get("errors", 0) > 0:
+        sys.exit(1)
