@@ -4,13 +4,20 @@ on:
   push:
     branches:
       - main
+  # Streamlit Community Cloud puts apps to sleep after 12 hours without
+  # traffic, and scheduled runs can start late, so check every 6 hours.
   schedule:
-      - cron: "0 */12 * * *"
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   wake-up:
     runs-on: ubuntu-latest
-    
+    timeout-minutes: 20
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -28,7 +35,10 @@ jobs:
         run: python wake_up_streamlit.py
 
       - name: Upload log file as artifact
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: wakeup-log
           path: wakeup_log.txt
+          retention-days: 7
+          if-no-files-found: warn
